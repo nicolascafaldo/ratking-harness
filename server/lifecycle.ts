@@ -94,8 +94,10 @@ export class LlamaLifecycleManager extends EventEmitter {
   private lastError: string | null = null;
   private activeRuntimeCtxSize: number | null = null;
   private activeBaseModelCtxSize: number | null = null;
+  private activeServerVision: boolean | null = null;
   private detectedRuntimeCtxByAlias = new Map<string, number>();
   private detectedBaseCtxByAlias = new Map<string, number>();
+  private detectedVisionByAlias = new Map<string, boolean>();
   private lastGenerationProgress: {
     alias: string;
     updatedAt: number;
@@ -148,6 +150,7 @@ export class LlamaLifecycleManager extends EventEmitter {
         prevModel.hfRepo !== nextModel.hfRepo
       ) {
         this.detectedRuntimeCtxByAlias.delete(alias);
+        this.detectedVisionByAlias.delete(alias);
       }
     }
     this.config = next;
@@ -263,6 +266,15 @@ export class LlamaLifecycleManager extends EventEmitter {
     return { runtimeCtxSize, baseModelCtxSize };
   }
 
+  public getActiveServerVision(alias?: string): boolean | null {
+    const target = alias || this.activeAlias;
+    if (!target) return null;
+    if (this.activeAlias === target && this.activeServerVision !== null) {
+      return this.activeServerVision;
+    }
+    return this.detectedVisionByAlias.get(target) ?? null;
+  }
+
   public recordObservedRuntimeContext(alias: string, perSlotCtxTokens: number): void {
     const clean = Math.round(perSlotCtxTokens);
     if (!alias || !Number.isFinite(clean) || clean < 256) return;
@@ -286,7 +298,7 @@ export class LlamaLifecycleManager extends EventEmitter {
     let runtimeCtx: number | null = null;
     let baseCtx: number | null = null;
     let totalSlotsFromServer: number | null = null;
-    let serverReportsVision = false;
+    let serverReportsVision: boolean | null = null;
 
     // 1. Probe GET /slots first — gives the exact per-slot n_ctx allocated in VRAM
     try {
@@ -316,8 +328,8 @@ export class LlamaLifecycleManager extends EventEmitter {
           default_generation_settings?: { n_ctx?: number; params?: { n_ctx?: number } };
           model_meta?: { n_ctx_train?: number };
         };
-        if (props.modalities?.vision === true) {
-          serverReportsVision = true;
+        if (typeof props.modalities?.vision === 'boolean') {
+          serverReportsVision = props.modalities.vision;
         }
         if (typeof props.total_slots === 'number' && props.total_slots > 0) {
           totalSlotsFromServer = props.total_slots;
@@ -389,11 +401,15 @@ export class LlamaLifecycleManager extends EventEmitter {
 
     this.activeRuntimeCtxSize = runtimeCtx;
     this.activeBaseModelCtxSize = baseCtx ?? runtimeCtx;
+    this.activeServerVision = serverReportsVision;
     if (runtimeCtx !== null) {
       this.detectedRuntimeCtxByAlias.set(alias, runtimeCtx);
     }
     if (this.activeBaseModelCtxSize !== null) {
       this.detectedBaseCtxByAlias.set(alias, this.activeBaseModelCtxSize);
+    }
+    if (serverReportsVision !== null) {
+      this.detectedVisionByAlias.set(alias, serverReportsVision);
     }
     if (runtimeCtx !== null || baseCtx !== null) {
       this.addLog(
@@ -401,15 +417,27 @@ export class LlamaLifecycleManager extends EventEmitter {
         'context',
         `Detected context for "${alias}": per-slot n_ctx=${runtimeCtx ?? 'n/a'}${
           totalSlotsFromServer ? ` (${totalSlotsFromServer} slot${totalSlotsFromServer === 1 ? '' : 's'})` : ''
-        }, base n_ctx_train=${baseCtx ?? 'n/a'}${serverReportsVision ? ', vision=enabled' : ''}.`
+        }, base n_ctx_train=${baseCtx ?? 'n/a'}${
+          serverReportsVision === true
+            ? ', vision=enabled'
+            : serverReportsVision === false
+              ? ', vision=disabled'
+              : ''
+        }.`
       );
     }
-    if (serverReportsVision) {
-      const entry = this.config.models[alias];
+    const entry = this.config.models[alias];
+    if (serverReportsVision === true) {
       if (entry && !entry.capabilities.includes('vision')) {
         entry.capabilities = [...entry.capabilities, 'vision'];
         this.emit('config', this.config);
       }
+    } else if (serverReportsVision === false && entry?.capabilities.includes('vision')) {
+      this.addLog(
+        'warn',
+        'vision',
+        `Model "${alias}" is marked vision-capable, but llama-server started with modalities.vision=false (no --mmproj projector loaded). Place the matching mmproj*.gguf alongside the model GGUF or configure --mmproj in Model Config and reload.`
+      );
     }
   }
 
@@ -615,6 +643,7 @@ export class LlamaLifecycleManager extends EventEmitter {
     this.targetAlias = null;
     this.activeRuntimeCtxSize = null;
     this.activeBaseModelCtxSize = null;
+    this.activeServerVision = null;
     this.startedAt = null;
     this.readyAt = null;
     this.lastRequestCompletedAt = null;
@@ -635,11 +664,20 @@ export class LlamaLifecycleManager extends EventEmitter {
     this.activeAlias = null;
     this.activeRuntimeCtxSize = null;
     this.activeBaseModelCtxSize = null;
+    this.activeServerVision = null;
     this.startedAt = Date.now();
     this.readyAt = null;
     this.lastError = null;
     this.lastCommand = built.fullArgv;
     this.emitStatus();
+
+    if (built.autoMmprojPath) {
+      this.addLog(
+        'lifecycle',
+        'vision',
+        `Auto-attached sibling vision projector for "${model.alias}": --mmproj ${built.autoMmprojPath}`
+      );
+    }
 
     // Pre-validate local GGUF paths; run head/metadata/tail security scan only when user has enabled ggufSecurityScan
     const verifyLocalGguf = (label: string, rawPath: string, missingError: (absPath: string) => string) => {
@@ -717,10 +755,52 @@ export class LlamaLifecycleManager extends EventEmitter {
 
     let child: ChildProcess;
     if (mode === 'live') {
+      const childEnv: NodeJS.ProcessEnv = { ...getEnrichedEnv() };
+      const useVkPool = Boolean(this.config.vulkanGpuPool) || process.env.LLAMERO_USE_VKPOOL === '1';
+      if (useVkPool && process.platform === 'linux') {
+        const candidateDirs = [
+          process.env.VKPOOL_LAYER_DIR?.trim(),
+          process.env.VKPOOL_HOME?.trim()
+            ? path.join(process.env.VKPOOL_HOME.trim(), 'build')
+            : '',
+          '/usr/local/share/vulkan/explicit_layer.d',
+          '/usr/share/vulkan/explicit_layer.d',
+          path.join(os.homedir(), '.local/share/vulkan/explicit_layer.d'),
+          path.join(os.homedir(), 'vkpool/build'),
+          path.resolve(process.cwd(), '../vkpool/build'),
+        ].filter(Boolean) as string[];
+
+        const foundDir = candidateDirs.find((dir) =>
+          fs.existsSync(path.join(dir, 'VkLayer_vkpool.json'))
+        );
+
+        if (foundDir) {
+          const manifestPath = path.join(foundDir, 'VkLayer_vkpool.json');
+          childEnv.VK_LAYER_PATH = childEnv.VK_LAYER_PATH
+            ? `${foundDir}:${childEnv.VK_LAYER_PATH}`
+            : foundDir;
+          const layerName = 'VK_LAYER_VKPOOL_unified_vram';
+          childEnv.VK_INSTANCE_LAYERS = childEnv.VK_INSTANCE_LAYERS
+            ? `${layerName}:${childEnv.VK_INSTANCE_LAYERS}`
+            : layerName;
+          childEnv.VKPOOL_ENABLE = '1';
+          this.addLog(
+            'lifecycle',
+            'info',
+            `Vulkan Multi-GPU Pool enabled via standalone layer (${manifestPath}).`
+          );
+        } else {
+          this.addLog(
+            'lifecycle',
+            'warn',
+            'Vulkan Multi-GPU Pool is enabled, but VkLayer_vkpool.json was not found. Install vkpool (https://github.com/nicolascafaldo/vkpool) or set VKPOOL_LAYER_DIR.'
+          );
+        }
+      }
       child = spawn(built.bin, built.args, {
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: getEnrichedEnv(),
+        env: childEnv,
       });
     } else {
       // Spawn the real local HTTP harness process with the exact llama-server flags
@@ -776,7 +856,7 @@ export class LlamaLifecycleManager extends EventEmitter {
           this.addLog(
             'warn',
             'lifecycle',
-            `Model "${model.alias}" chat template is not PEG-native in llama-server. Llamero's automatic tool-call & <think> fallback parser will handle its output; for native PEG parsing, set --chat-template in Model Config.`
+            `Model "${model.alias}" chat template is not PEG-native in llama-server. RatKing's automatic tool-call & <think> fallback parser will handle its output; for native PEG parsing, set --chat-template in Model Config.`
           );
         }
         // Track live llama-server generation & prompt-eval heartbeats so buffered --jinja tool calls never look stalled
@@ -820,6 +900,11 @@ export class LlamaLifecycleManager extends EventEmitter {
           this.activeAlias = null;
           this.activeRuntimeCtxSize = null;
           this.activeBaseModelCtxSize = null;
+          this.activeServerVision = false;
+          this.startedAt = null;
+          this.readyAt = null;
+          this.lastRequestCompletedAt = null;
+          this.lastGenerationProgress = null;
           this.inFlightRequests = 0;
           if (code !== 0 || signal) {
             this.lastError = `Active model "${model.alias}" crashed (${childStatus.exitInfo}).`;

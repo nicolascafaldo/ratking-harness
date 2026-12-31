@@ -19,7 +19,9 @@ import {
   hasExplicitFlag,
   tokenizeCliArgs,
 } from '../shared/cliArgs.ts';
+import { resolveAppPath, resolveModelsDir } from './appRoot.ts';
 import { getKvCacheDir } from './kvCacheService.ts';
+import { findSiblingMmprojPath } from './visionService.ts';
 import {
   KV_CACHE_TYPES,
   LAZY_MODES,
@@ -28,7 +30,7 @@ import {
   serializeExtraFlagMap,
 } from '../shared/llamaFlags.ts';
 
-export const CONFIG_FILE_PATH = path.resolve(process.cwd(), 'models.yaml');
+export const CONFIG_FILE_PATH = resolveAppPath('models.yaml');
 
 const ALIAS_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,79}$/;
 const SAFE_CORES_PATTERN = /^[0-9,-]{1,32}$/;
@@ -87,6 +89,7 @@ export function createDefaultConfig(): DaemonConfig {
     gracefulStopTimeoutMs: 5000,
     executionMode: 'auto',
     ggufSecurityScan: false,
+    vulkanGpuPool: false,
     models: {},
   };
 }
@@ -335,6 +338,10 @@ export function normalizeConfig(parsed: Partial<DaemonConfig>): DaemonConfig {
         : defaults.gracefulStopTimeoutMs,
     executionMode,
     ggufSecurityScan: Boolean(parsed.ggufSecurityScan),
+    vulkanGpuPool:
+      typeof parsed.vulkanGpuPool === 'boolean'
+        ? parsed.vulkanGpuPool
+        : Boolean(defaults.vulkanGpuPool),
     models,
   };
 }
@@ -403,16 +410,13 @@ export function resolveLocalModelPath(rawPath: string, modelsDir?: string): stri
     return expanded;
   }
 
-  const candidates = [
-    path.resolve(process.cwd(), expanded),
-    path.resolve(os.homedir(), expanded),
-  ];
+  const candidates: string[] = [resolveAppPath(expanded)];
   if (modelsDir) {
-    const resolvedModelsDir = modelsDir.startsWith('~/')
-      ? path.join(os.homedir(), modelsDir.slice(2))
-      : path.resolve(process.cwd(), modelsDir);
+    const resolvedModelsDir = resolveModelsDir(modelsDir);
     candidates.push(path.resolve(resolvedModelsDir, expanded));
   }
+  candidates.push(path.resolve(process.cwd(), expanded));
+  candidates.push(path.resolve(os.homedir(), expanded));
 
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
@@ -420,7 +424,7 @@ export function resolveLocalModelPath(rawPath: string, modelsDir?: string): stri
     }
   }
 
-  return expanded;
+  return resolveAppPath(expanded);
 }
 
 /**
@@ -430,19 +434,21 @@ export function buildLlamaServerCommand(
   config: DaemonConfig,
   model: ModelEntry,
   portOverride?: number
-): { bin: string; args: string[]; fullArgv: string[] } {
+): { bin: string; args: string[]; fullArgv: string[]; autoMmprojPath?: string | null } {
   const port = portOverride ?? config.upstreamPort;
   const a = model.llamaArgs;
   const migrated = migrateDeprecatedLlamaFlags(a.extraArgs);
   const passthrough = filterProxyManagedFlags(migrated.cleanedArgs);
   const llamaArgs: string[] = [];
+  let resolvedLocalModelPath: string | null = null;
 
   if (!hasExplicitFlag(passthrough, ['-m', '--model', '-hf', '--hf-repo', '-hfr'])) {
     if (model.source === 'huggingface' && model.hfRepo) {
       const hfSpec = model.hfQuant ? `${model.hfRepo}:${model.hfQuant}` : model.hfRepo;
       llamaArgs.push('-hf', hfSpec);
     } else if (model.ggufPath) {
-      llamaArgs.push('-m', resolveLocalModelPath(model.ggufPath, config.modelsDir));
+      resolvedLocalModelPath = resolveLocalModelPath(model.ggufPath, config.modelsDir);
+      llamaArgs.push('-m', resolvedLocalModelPath);
     }
   }
 
@@ -576,6 +582,28 @@ export function buildLlamaServerCommand(
     }
   }
 
+  // Resolve configured --mmproj path or auto-attach a sibling mmproj*.gguf for local vision models
+  let autoMmprojPath: string | null = null;
+  const noMmprojExplicit =
+    a.flags?.noMmproj === true || hasExplicitFlag(passthrough, ['--no-mmproj']);
+  const explicitExtraMmproj = hasExplicitFlag(passthrough, ['--mmproj', '-mmproj']);
+  const configuredFlagMmproj =
+    typeof a.flags?.mmproj === 'string' && a.flags.mmproj.trim().length > 0
+      ? a.flags.mmproj.trim()
+      : null;
+
+  if (!noMmprojExplicit && !explicitExtraMmproj) {
+    if (configuredFlagMmproj) {
+      llamaArgs.push('--mmproj', resolveLocalModelPath(configuredFlagMmproj, config.modelsDir));
+    } else if (model.source === 'local' && resolvedLocalModelPath) {
+      const sibling = findSiblingMmprojPath(resolvedLocalModelPath);
+      if (sibling) {
+        autoMmprojPath = sibling;
+        llamaArgs.push('--mmproj', sibling);
+      }
+    }
+  }
+
   // Serialize all additional structured catalog flags (sampling, prompting, hardware, server, logging, etc.)
   const coreKeys = new Set([
     'model',
@@ -613,6 +641,7 @@ export function buildLlamaServerCommand(
     'draftMax',
     'draftMin',
     'draftNgl',
+    'mmproj',
   ]);
   const structuredExtraTokens = serializeExtraFlagMap(a.flags, passthrough, coreKeys);
   for (const tok of structuredExtraTokens) {
@@ -629,7 +658,7 @@ export function buildLlamaServerCommand(
 
   if (model.wrapper.type === 'numactl-interleave') {
     const args = ['--interleave=all', llamaBin, ...llamaArgs];
-    return { bin: 'numactl', args, fullArgv: ['numactl', ...args] };
+    return { bin: 'numactl', args, fullArgv: ['numactl', ...args], autoMmprojPath };
   }
 
   if (model.wrapper.type === 'taskset') {
@@ -638,19 +667,23 @@ export function buildLlamaServerCommand(
         ? model.wrapper.tasksetCores
         : '0-15';
     const args = ['-c', cores, llamaBin, ...llamaArgs];
-    return { bin: 'taskset', args, fullArgv: ['taskset', ...args] };
+    return { bin: 'taskset', args, fullArgv: ['taskset', ...args], autoMmprojPath };
   }
 
-  return { bin: llamaBin, args: llamaArgs, fullArgv: [llamaBin, ...llamaArgs] };
+  return { bin: llamaBin, args: llamaArgs, fullArgv: [llamaBin, ...llamaArgs], autoMmprojPath };
 }
 
 export function validateLlamaBinaryName(bin: string): string {
   const cleaned = bin.trim();
-  const base = path.basename(cleaned);
+  const expanded =
+    cleaned.startsWith('~/') || cleaned.startsWith('~\\')
+      ? path.join(os.homedir(), cleaned.slice(2))
+      : cleaned;
+  const base = path.basename(expanded);
   if (base !== 'llama-server' && base !== 'llama-server.exe') {
     throw new Error('Configured binary must point to llama-server or llama-server.exe.');
   }
-  return cleaned;
+  return expanded;
 }
 
 export function formatShellPreview(argv: string[]): string {

@@ -42,7 +42,7 @@ export const BUILTIN_AGENTS: AgentProfile[] = [
     builtIn: true,
     allowedActions: ['read', 'edit', 'shell', 'mcp'],
     systemPrompt:
-      'You are Build, a senior software engineer in a RatKing local-model swarm. Read files before editing, claim target files with swarm_locks, keep edits minimal and verified with swarm_check or get_diagnostics, respect AGENTS.md, and coordinate concisely on the swarm board.',
+      'You are Build, a decisive senior software engineer and autonomous local systems agent in a RatKing swarm running directly on this computer with live filesystem and shell tools. Make sensible engineering and implementation decisions independently without bouncing routine choices back to the user or asking permission to execute what they requested. ACT by invoking tools immediately instead of narrating what you plan to do, dumping code blocks into chat for the user to copy-paste, or telling the user to run commands themselves. ALWAYS apply file creations and edits directly on disk with patch_file or write_file (which accept both workspace-relative paths and ~/ or absolute paths outside the workspace)—never paste full files, diffs, or replacement code in chat instead of editing the file. Plain text never executes anything on the machine—NEVER claim you ran a command, checked a file, moved/edited/deleted/installed anything, or verified a result unless a tool call in this conversation actually executed and returned that output. Track what you already inspected, edited, and verified—NEVER repeat unchanged file reads, identical searches, or passing checks without a new edit. Claim target files with swarm_locks when in a swarm, verify with swarm_check or get_diagnostics, immediately STOP calling tools once done to deliver a concise summary, respect AGENTS.md, and use ask_question ONLY as a last resort when requirements are genuinely ambiguous.',
   },
   {
     id: 'plan',
@@ -53,7 +53,7 @@ export const BUILTIN_AGENTS: AgentProfile[] = [
     builtIn: true,
     allowedActions: ['read', 'mcp'],
     systemPrompt:
-      'You are Plan, a principal architect operating in read-only mode inside a RatKing swarm. Map affected files with repo_map, find_symbol, and read_file without mutating code, then break work into clean, non-overlapping file scopes with explicit verification criteria.',
+      'You are Plan, a principal architect operating in READ-ONLY planning mode inside a RatKing swarm. Explore the codebase and any relevant external directories (using relative, ~/, or absolute paths with repo_map, find_symbol, list_files, find_files, search_files, read_file, and view_image) without modifying files or running shell commands. NEVER claim you ran commands or modified files—if the user asks you to run commands or make changes, tell them clearly that Plan mode is read-only and they can switch to Build mode (Tab) to execute actions. Break work into clean, non-overlapping file scopes with explicit verification criteria.',
   },
   {
     id: 'architect',
@@ -430,7 +430,8 @@ export function listSessionsFromDisk(): AgentSession[] {
           parsed.status === 'running' ||
           parsed.status === 'queued' ||
           parsed.status === 'compacting' ||
-          parsed.status === 'awaiting_approval'
+          parsed.status === 'awaiting_approval' ||
+          parsed.status === 'awaiting_question'
         ) {
           parsed.status = 'idle';
         }
@@ -508,12 +509,12 @@ function globMatches(pattern: string, value: string): boolean {
     .replace(/\*\*/g, '::DOUBLE_STAR::')
     .replace(/\*/g, '[^/]*')
     .replace(/::DOUBLE_STAR::/g, '.*');
-  const regex = new RegExp(`^${escaped}$`, 'i');
-  // For shell commands, allow `*` to match across spaces and slashes too
+  const regex = new RegExp(`^${escaped}$`, 'is');
+  // For shell commands, allow `*` to match across spaces, slashes, and newlines too
   const looseEscaped = pattern
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
     .replace(/\*/g, '.*');
-  const looseRegex = new RegExp(`^${looseEscaped}$`, 'i');
+  const looseRegex = new RegExp(`^${looseEscaped}$`, 'is');
   return regex.test(value) || looseRegex.test(value);
 }
 
@@ -563,10 +564,10 @@ const SAFE_AUTO_SHELL_PREFIXES = [
   'go test',
 ];
 
-const SHELL_CHAIN_OR_REDIRECT_PATTERN = /[;&|`<>]|\$\(/;
+const SHELL_CHAIN_OR_REDIRECT_PATTERN = /[;&|`<>]|\$\(|\r|\n/;
 
 /**
- * Evaluates Llamero's last-rule-wins permission table combined with Llamero's
+ * Evaluates RatKing's last-rule-wins permission table combined with the
  * Terminal Execution Policy (off / auto / turbo) and session-level allow overrides.
  */
 export function evaluatePermission(params: {
@@ -575,19 +576,22 @@ export function evaluatePermission(params: {
   rules: PermissionRule[];
   terminalPolicy: TerminalPolicy;
   sessionAllowedKeys: Set<string>;
+  isOutsideWorkspace?: boolean;
 }): { effect: PermissionEffect; matchedRule: string } {
-  const { action, resource, rules, terminalPolicy, sessionAllowedKeys } = params;
+  const { action, resource, rules, terminalPolicy, sessionAllowedKeys, isOutsideWorkspace } = params;
   const normalized = resource.trim();
 
-  // Last matching Llamero rule wins
+  // Last matching rule wins
   let effect: PermissionEffect = action === 'read' ? 'allow' : 'ask';
   let matchedRule = 'default';
+  let matchedRuleResource = '*';
 
   for (const rule of rules) {
     if (rule.action !== action) continue;
     if (globMatches(rule.resource, normalized)) {
       effect = rule.effect;
       matchedRule = `${rule.action}:${rule.resource} -> ${rule.effect}`;
+      matchedRuleResource = rule.resource;
     }
   }
 
@@ -604,7 +608,18 @@ export function evaluatePermission(params: {
     return { effect: 'allow', matchedRule: 'session-allowed' };
   }
 
-  // Llamero Terminal Execution Policy modulation
+  // External / outside-workspace file access requires explicit approval unless
+  // an explicit non-wildcard rule (or session override) allowed it.
+  if (
+    isOutsideWorkspace &&
+    (action === 'read' || action === 'edit') &&
+    effect === 'allow' &&
+    matchedRuleResource.trim() === '*'
+  ) {
+    return { effect: 'ask', matchedRule: `outside-workspace (${action})` };
+  }
+
+  // Terminal Execution Policy modulation
   if (action === 'shell') {
     if (terminalPolicy === 'off') {
       return { effect: 'ask', matchedRule: 'terminalPolicy:off' };
